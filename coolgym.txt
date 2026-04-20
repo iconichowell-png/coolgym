@@ -1,7 +1,7 @@
-
 local Players = game:GetService("Players")
 local ProximityPromptService = game:GetService("ProximityPromptService")
 local VirtualInputManager = game:GetService("VirtualInputManager")
+local UserInputService = game:GetService("UserInputService")
 local player = Players.LocalPlayer
 local PlayerGui = player:WaitForChild("PlayerGui")
 
@@ -43,20 +43,33 @@ end
 local CONFIG = {
 	FolderName = (type(ge.TRASH_FOLDER_NAME) == "string" and ge.TRASH_FOLDER_NAME ~= "") and ge.TRASH_FOLDER_NAME or "TrashLocations",
 	PartName = (type(ge.TRASH_PART_NAME) == "string" and ge.TRASH_PART_NAME ~= "") and ge.TRASH_PART_NAME or "Part",
-	
-	StepDelay = (type(ge.TRASH_STEP_DELAY) == "number" and ge.TRASH_STEP_DELAY >= 0) and ge.TRASH_STEP_DELAY or 0.12,
-	
-	YOffset = (type(ge.TRASH_Y_OFFSET) == "number") and ge.TRASH_Y_OFFSET or 3,
+	StepDelay = (type(ge.TRASH_STEP_DELAY) == "number" and ge.TRASH_STEP_DELAY >= 0) and ge.TRASH_STEP_DELAY or 0.04,
 
-	PromptRadius = (type(ge.TRASH_PROMPT_RADIUS) == "number" and ge.TRASH_PROMPT_RADIUS > 0) and ge.TRASH_PROMPT_RADIUS or 18,
-	
-	FireBurst = (type(ge.TRASH_FIRE_BURST) == "number" and ge.TRASH_FIRE_BURST >= 1) and math.floor(ge.TRASH_FIRE_BURST) or 4,
-	BurstInterval = (type(ge.TRASH_BURST_INTERVAL) == "number" and ge.TRASH_BURST_INTERVAL >= 0) and ge.TRASH_BURST_INTERVAL or 0.06,
-	
+	YOffset = (type(ge.TRASH_Y_OFFSET) == "number") and ge.TRASH_Y_OFFSET or 3,
+	PromptRadius = (type(ge.TRASH_PROMPT_RADIUS) == "number" and ge.TRASH_PROMPT_RADIUS > 0) and ge.TRASH_PROMPT_RADIUS or 7,
+	PromptFires = (type(ge.TRASH_PROMPT_FIRES) == "number" and ge.TRASH_PROMPT_FIRES >= 1) and math.floor(ge.TRASH_PROMPT_FIRES) or 5,
+	PromptFireGap = (type(ge.TRASH_PROMPT_FIRE_GAP) == "number" and ge.TRASH_PROMPT_FIRE_GAP >= 0) and ge.TRASH_PROMPT_FIRE_GAP or 0.11,
+	PromptHoldDuration = (type(ge.TRASH_PROMPT_HOLD) == "number" and ge.TRASH_PROMPT_HOLD >= 0) and ge.TRASH_PROMPT_HOLD or 0.5,
+	PromptTextFilter = (function()
+		if ge.TRASH_PROMPT_TEXT_FILTER == false then
+			return nil
+		end
+		if type(ge.TRASH_PROMPT_TEXT_FILTER) == "string" then
+			if ge.TRASH_PROMPT_TEXT_FILTER == "" then
+				return nil
+			end
+			return string.lower(ge.TRASH_PROMPT_TEXT_FILTER)
+		end
+		return "food"
+	end)(),
 	InteractKey = resolveKeyCode(),
-	EBurst = (type(ge.TRASH_E_BURST) == "number" and ge.TRASH_E_BURST >= 1) and math.floor(ge.TRASH_E_BURST) or 5,
-	EInterval = (type(ge.TRASH_E_INTERVAL) == "number" and ge.TRASH_E_INTERVAL >= 0) and ge.TRASH_E_INTERVAL or 0.04,
+	EBurst = (type(ge.TRASH_E_BURST) == "number" and ge.TRASH_E_BURST >= 1) and math.floor(ge.TRASH_E_BURST) or 2,
+	EInterval = (type(ge.TRASH_E_INTERVAL) == "number" and ge.TRASH_E_INTERVAL >= 0) and ge.TRASH_E_INTERVAL or 0.025,
 	UseInstantE = ge.TRASH_INSTANT_E ~= false,
+	UseAutoMouse = ge.TRASH_AUTO_MOUSE ~= false,
+	MouseClicks = (type(ge.TRASH_MOUSE_CLICKS) == "number" and ge.TRASH_MOUSE_CLICKS >= 1) and math.floor(ge.TRASH_MOUSE_CLICKS) or 4,
+	MouseClickGap = (type(ge.TRASH_MOUSE_CLICK_GAP) == "number" and ge.TRASH_MOUSE_CLICK_GAP >= 0) and ge.TRASH_MOUSE_CLICK_GAP or 0.055,
+	MouseUseCursor = ge.TRASH_MOUSE_USE_CURSOR == true,
 }
 
 local function getHRP()
@@ -93,6 +106,43 @@ local function tapInteractE(times)
 end
 
 
+local function getVirtualClickXY()
+	if CONFIG.MouseUseCursor then
+		local p = UserInputService:GetMouseLocation()
+		return p.X, p.Y
+	end
+	local cam = workspace.CurrentCamera
+	if cam then
+		local vs = cam.ViewportSize
+		return vs.X * 0.5, vs.Y * 0.5
+	end
+	return 400, 300
+end
+
+local function virtualLeftClickOnce()
+	local x, y = getVirtualClickXY()
+	pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
+	end)
+	task.wait(0.02)
+	pcall(function()
+		VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
+	end)
+end
+
+local function virtualEatMouseClicks()
+	if not CONFIG.UseAutoMouse then
+		return
+	end
+	for n = 1, CONFIG.MouseClicks do
+		virtualLeftClickOnce()
+		if n < CONFIG.MouseClicks then
+			task.wait(CONFIG.MouseClickGap)
+		end
+	end
+end
+
+
 local function firePrompt(prompt)
 	if typeof(prompt) ~= "Instance" or not prompt:IsA("ProximityPrompt") then
 		return false
@@ -101,9 +151,12 @@ local function firePrompt(prompt)
 		pcall(fireproximityprompt, prompt)
 		return true
 	end
-	
+	local hold = CONFIG.PromptHoldDuration
 	local ok = pcall(function()
 		prompt:InputHoldBegin()
+		if hold > 0 then
+			task.wait(hold)
+		end
 		prompt:InputHoldEnd()
 	end)
 	return ok
@@ -123,21 +176,75 @@ local function getPromptPosition(prompt)
 	return nil
 end
 
-local function fireNearbyPrompts(origin, radius)
-	local fired = 0
+local function promptMatchesTextFilter(prompt)
+	local needle = CONFIG.PromptTextFilter
+	if not needle then
+		return true
+	end
+	local function has(s)
+		if type(s) ~= "string" or s == "" then
+			return false
+		end
+		return string.find(string.lower(s), needle, 1, true) ~= nil
+	end
+	if has(prompt.ActionText) or has(prompt.ObjectText) then
+		return true
+	end
+	local p = prompt.Parent
+	for _ = 1, 8 do
+		if not p then
+			break
+		end
+		if has(p.Name) then
+			return true
+		end
+		p = p.Parent
+	end
+	return false
+end
+
+
+local function fireClosestPrompt(origin, radius)
+	local candidates = {}
 	for _, d in ipairs(workspace:GetDescendants()) do
 		if d:IsA("ProximityPrompt") and d.Enabled then
 			local pos = getPromptPosition(d)
-			if pos and (pos - origin).Magnitude <= radius then
-				for _ = 1, CONFIG.FireBurst do
-					firePrompt(d)
-					task.wait(CONFIG.BurstInterval)
+			if pos then
+				local dist = (pos - origin).Magnitude
+				if dist <= radius then
+					table.insert(candidates, { prompt = d, dist = dist })
 				end
-				fired = fired + 1
 			end
 		end
 	end
-	return fired
+	local function pickClosest(onlyIfMatchesFilter)
+		local bestPrompt, bestDist
+		for _, c in ipairs(candidates) do
+			if not onlyIfMatchesFilter or promptMatchesTextFilter(c.prompt) then
+				if bestDist == nil or c.dist < bestDist then
+					bestDist = c.dist
+					bestPrompt = c.prompt
+				end
+			end
+		end
+		return bestPrompt
+	end
+	local bestPrompt = pickClosest(true)
+	if not bestPrompt and CONFIG.PromptTextFilter then
+		bestPrompt = pickClosest(false)
+	end
+	if not bestPrompt then
+		return 0
+	end
+	local fires = 0
+	for pass = 1, CONFIG.PromptFires do
+		firePrompt(bestPrompt)
+		fires = fires + 1
+		if pass < CONFIG.PromptFires then
+			task.wait(CONFIG.PromptFireGap)
+		end
+	end
+	return fires
 end
 
 local function collectParts(folder)
@@ -195,12 +302,12 @@ local function processPartList(parts)
 		if not teleportToPart(part) then
 			warn("[TrashPickup] Teleport failed for", part:GetFullName())
 		else
-			task.wait(0.03)
+			task.wait(0.02)
 			tapInteractE()
+			virtualEatMouseClicks()
 			local origin = getHRP() and getHRP().Position or part.Position
-			local n = fireNearbyPrompts(origin, CONFIG.PromptRadius)
-			tapInteractE(3)
-			print(string.format("[TrashPickup] %d/%d %s | prompts fired: %d", i, #parts, part.Name, n))
+			local n = fireClosestPrompt(origin, CONFIG.PromptRadius)
+			print(string.format("[TrashPickup] %d/%d %s | fires: %d r=%.1f", i, #parts, part.Name, n, CONFIG.PromptRadius))
 		end
 		task.wait(CONFIG.StepDelay)
 	end
@@ -216,14 +323,14 @@ local function runTrashWorker()
 			else
 				local parts = collectParts(folder)
 				if #parts == 0 then
-					task.wait(0.35)
+					task.wait(0.2)
 				else
 					print("[TrashPickup] Scan:", #parts, CONFIG.PartName .. "(s) in", folder.Name)
 					processPartList(parts)
 					if ge.TRASH_PICKUP_STOP then
 						break
 					end
-					task.wait(0.25)
+					task.wait(0.12)
 				end
 			end
 		end
@@ -285,4 +392,3 @@ toggleBtn.MouseButton1Click:Connect(function()
 		runTrashWorker()
 	end
 end)
-
