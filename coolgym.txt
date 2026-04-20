@@ -1,0 +1,288 @@
+
+local Players = game:GetService("Players")
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local player = Players.LocalPlayer
+local PlayerGui = player:WaitForChild("PlayerGui")
+
+local ge = getgenv and getgenv() or {}
+
+
+if ge.TRASH_INSTANT_HOLD ~= false then
+	if ge._TrashPickupPromptHoldConn then
+		pcall(function()
+			ge._TrashPickupPromptHoldConn:Disconnect()
+		end)
+		ge._TrashPickupPromptHoldConn = nil
+	end
+	local okHook, errHook = pcall(function()
+		ge._TrashPickupPromptHoldConn = ProximityPromptService.PromptButtonHoldBegan:Connect(function(prompt)
+			if typeof(prompt) ~= "Instance" or not prompt:IsA("ProximityPrompt") then
+				return
+			end
+			if typeof(fireproximityprompt) == "function" then
+				pcall(fireproximityprompt, prompt)
+			end
+		end)
+	end)
+	if okHook then
+		print("[TrashPickup] Instant interact: PromptButtonHoldBegan → fireproximityprompt")
+	else
+		warn("[TrashPickup] PromptButtonHoldBegan hook failed:", errHook)
+	end
+end
+
+local function resolveKeyCode()
+	local k = ge.TRASH_INTERACT_KEY
+	if typeof(k) == "EnumItem" and k.EnumType == Enum.KeyCode then
+		return k
+	end
+	return Enum.KeyCode.E
+end
+
+local CONFIG = {
+	FolderName = (type(ge.TRASH_FOLDER_NAME) == "string" and ge.TRASH_FOLDER_NAME ~= "") and ge.TRASH_FOLDER_NAME or "TrashLocations",
+	PartName = (type(ge.TRASH_PART_NAME) == "string" and ge.TRASH_PART_NAME ~= "") and ge.TRASH_PART_NAME or "Part",
+	
+	StepDelay = (type(ge.TRASH_STEP_DELAY) == "number" and ge.TRASH_STEP_DELAY >= 0) and ge.TRASH_STEP_DELAY or 0.12,
+	
+	YOffset = (type(ge.TRASH_Y_OFFSET) == "number") and ge.TRASH_Y_OFFSET or 3,
+
+	PromptRadius = (type(ge.TRASH_PROMPT_RADIUS) == "number" and ge.TRASH_PROMPT_RADIUS > 0) and ge.TRASH_PROMPT_RADIUS or 18,
+	
+	FireBurst = (type(ge.TRASH_FIRE_BURST) == "number" and ge.TRASH_FIRE_BURST >= 1) and math.floor(ge.TRASH_FIRE_BURST) or 4,
+	BurstInterval = (type(ge.TRASH_BURST_INTERVAL) == "number" and ge.TRASH_BURST_INTERVAL >= 0) and ge.TRASH_BURST_INTERVAL or 0.06,
+	
+	InteractKey = resolveKeyCode(),
+	EBurst = (type(ge.TRASH_E_BURST) == "number" and ge.TRASH_E_BURST >= 1) and math.floor(ge.TRASH_E_BURST) or 5,
+	EInterval = (type(ge.TRASH_E_INTERVAL) == "number" and ge.TRASH_E_INTERVAL >= 0) and ge.TRASH_E_INTERVAL or 0.04,
+	UseInstantE = ge.TRASH_INSTANT_E ~= false,
+}
+
+local function getHRP()
+	local ch = player.Character
+	if not ch then
+		return nil
+	end
+	return ch:FindFirstChild("HumanoidRootPart")
+end
+
+local function getTrashFolder()
+	local ws = workspace:FindFirstChild(CONFIG.FolderName)
+	if ws and (ws:IsA("Folder") or ws:IsA("Model")) then
+		return ws
+	end
+	return workspace:WaitForChild(CONFIG.FolderName, 10)
+end
+
+
+local function tapInteractE(times)
+	if not CONFIG.UseInstantE then
+		return
+	end
+	local key = CONFIG.InteractKey
+	times = times or CONFIG.EBurst
+	for _ = 1, times do
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, key, false, game)
+			task.wait(0.02)
+			VirtualInputManager:SendKeyEvent(false, key, false, game)
+		end)
+		task.wait(CONFIG.EInterval)
+	end
+end
+
+
+local function firePrompt(prompt)
+	if typeof(prompt) ~= "Instance" or not prompt:IsA("ProximityPrompt") then
+		return false
+	end
+	if typeof(fireproximityprompt) == "function" then
+		pcall(fireproximityprompt, prompt)
+		return true
+	end
+	
+	local ok = pcall(function()
+		prompt:InputHoldBegin()
+		prompt:InputHoldEnd()
+	end)
+	return ok
+end
+
+local function getPromptPosition(prompt)
+	local p = prompt.Parent
+	if not p then
+		return nil
+	end
+	if p:IsA("BasePart") then
+		return p.Position
+	end
+	if p:IsA("Attachment") then
+		return p.WorldPosition
+	end
+	return nil
+end
+
+local function fireNearbyPrompts(origin, radius)
+	local fired = 0
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if d:IsA("ProximityPrompt") and d.Enabled then
+			local pos = getPromptPosition(d)
+			if pos and (pos - origin).Magnitude <= radius then
+				for _ = 1, CONFIG.FireBurst do
+					firePrompt(d)
+					task.wait(CONFIG.BurstInterval)
+				end
+				fired = fired + 1
+			end
+		end
+	end
+	return fired
+end
+
+local function collectParts(folder)
+	local list = {}
+	for _, ch in ipairs(folder:GetChildren()) do
+		if ch.Name == CONFIG.PartName and (ch:IsA("BasePart") or ch:IsA("Model")) then
+			table.insert(list, ch)
+		end
+	end
+	table.sort(list, function(a, b)
+		return a:GetFullName() < b:GetFullName()
+	end)
+	return list
+end
+
+local function teleportToPart(part)
+	local hrp = getHRP()
+	if not hrp then
+		return false
+	end
+	local pos
+	if part:IsA("Model") then
+		pos = part:GetPivot().Position
+	elseif part:IsA("BasePart") then
+		pos = part.Position
+	else
+		return false
+	end
+	pos = pos + Vector3.new(0, CONFIG.YOffset, 0)
+	hrp.CFrame = CFrame.new(pos)
+	return true
+end
+
+
+local guiRunning = false
+local toggleBtn
+
+local function setToggleVisual()
+	if toggleBtn then
+		toggleBtn.Text = guiRunning and "Stop" or "Start"
+	end
+end
+
+local function processPartList(parts)
+	for i, part in ipairs(parts) do
+		if ge.TRASH_PICKUP_STOP then
+			return
+		end
+		local hrp = getHRP()
+		if not hrp then
+			warn("[TrashPickup] No character — waiting…")
+			player.CharacterAdded:Wait()
+			task.wait(0.5)
+		end
+		if not teleportToPart(part) then
+			warn("[TrashPickup] Teleport failed for", part:GetFullName())
+		else
+			task.wait(0.03)
+			tapInteractE()
+			local origin = getHRP() and getHRP().Position or part.Position
+			local n = fireNearbyPrompts(origin, CONFIG.PromptRadius)
+			tapInteractE(3)
+			print(string.format("[TrashPickup] %d/%d %s | prompts fired: %d", i, #parts, part.Name, n))
+		end
+		task.wait(CONFIG.StepDelay)
+	end
+end
+
+local function runTrashWorker()
+	task.spawn(function()
+		while not ge.TRASH_PICKUP_STOP do
+			local folder = getTrashFolder()
+			if not folder then
+				warn("[TrashPickup] Missing Workspace." .. CONFIG.FolderName .. " — retrying…")
+				task.wait(1)
+			else
+				local parts = collectParts(folder)
+				if #parts == 0 then
+					task.wait(0.35)
+				else
+					print("[TrashPickup] Scan:", #parts, CONFIG.PartName .. "(s) in", folder.Name)
+					processPartList(parts)
+					if ge.TRASH_PICKUP_STOP then
+						break
+					end
+					task.wait(0.25)
+				end
+			end
+		end
+		guiRunning = false
+		setToggleVisual()
+		print("[TrashPickup] Stopped.")
+	end)
+end
+
+local oldGui = PlayerGui:FindFirstChild("TrashPickupTeleportGui")
+if oldGui then
+	oldGui:Destroy()
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "TrashPickupTeleportGui"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = PlayerGui
+
+local panel = Instance.new("Frame")
+panel.Name = "Panel"
+panel.Size = UDim2.new(0, 152, 0, 48)
+panel.Position = UDim2.new(0, 14, 0.5, -24)
+panel.BackgroundColor3 = Color3.fromRGB(38, 38, 40)
+panel.BorderSizePixel = 0
+panel.Parent = screenGui
+
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(72, 72, 76)
+stroke.Thickness = 1
+stroke.Parent = panel
+
+toggleBtn = Instance.new("TextButton")
+toggleBtn.Name = "Toggle"
+toggleBtn.Size = UDim2.new(1, -12, 1, -10)
+toggleBtn.Position = UDim2.new(0, 6, 0, 5)
+toggleBtn.BackgroundColor3 = Color3.fromRGB(105, 105, 110)
+toggleBtn.BorderSizePixel = 0
+toggleBtn.Font = Enum.Font.GothamMedium
+toggleBtn.TextSize = 16
+toggleBtn.TextColor3 = Color3.new(1, 1, 1)
+toggleBtn.Text = "Start"
+toggleBtn.AutoButtonColor = true
+toggleBtn.Parent = panel
+
+toggleBtn.MouseButton1Click:Connect(function()
+	if guiRunning then
+		ge.TRASH_PICKUP_STOP = true
+	else
+		local folder = getTrashFolder()
+		if not folder then
+			warn("[TrashPickup] Missing Workspace." .. CONFIG.FolderName)
+			return
+		end
+		ge.TRASH_PICKUP_STOP = false
+		guiRunning = true
+		setToggleVisual()
+		runTrashWorker()
+	end
+end)
+
