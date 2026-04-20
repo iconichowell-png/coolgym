@@ -7,7 +7,6 @@ local PlayerGui = player:WaitForChild("PlayerGui")
 
 local ge = getgenv and getgenv() or {}
 
-
 if ge.TRASH_INSTANT_HOLD ~= false then
 	if ge._TrashPickupPromptHoldConn then
 		pcall(function()
@@ -17,7 +16,7 @@ if ge.TRASH_INSTANT_HOLD ~= false then
 	end
 	local okHook, errHook = pcall(function()
 		ge._TrashPickupPromptHoldConn = ProximityPromptService.PromptButtonHoldBegan:Connect(function(prompt)
-			
+			-- Defer avoids re-entrant fireproximityprompt → HoldBegan loops that freeze/crash the client.
 			task.defer(function()
 				if typeof(prompt) ~= "Instance" or not prompt:IsA("ProximityPrompt") then
 					return
@@ -47,7 +46,7 @@ local CONFIG = {
 	FolderName = (type(ge.TRASH_FOLDER_NAME) == "string" and ge.TRASH_FOLDER_NAME ~= "") and ge.TRASH_FOLDER_NAME or "TrashLocations",
 	PartName = (type(ge.TRASH_PART_NAME) == "string" and ge.TRASH_PART_NAME ~= "") and ge.TRASH_PART_NAME or "Part",
 	StepDelay = (type(ge.TRASH_STEP_DELAY) == "number" and ge.TRASH_STEP_DELAY >= 0) and ge.TRASH_STEP_DELAY or 0.04,
-	
+
 	YOffset = (type(ge.TRASH_Y_OFFSET) == "number") and ge.TRASH_Y_OFFSET or 3,
 	PromptRadius = (type(ge.TRASH_PROMPT_RADIUS) == "number" and ge.TRASH_PROMPT_RADIUS > 0) and ge.TRASH_PROMPT_RADIUS or 7,
 	PromptFires = (type(ge.TRASH_PROMPT_FIRES) == "number" and ge.TRASH_PROMPT_FIRES >= 1) and math.floor(ge.TRASH_PROMPT_FIRES) or 5,
@@ -76,7 +75,12 @@ local CONFIG = {
 	AutoEatLoopGap = (type(ge.TRASH_AUTO_EAT_LOOP_GAP) == "number" and ge.TRASH_AUTO_EAT_LOOP_GAP >= 0) and ge.TRASH_AUTO_EAT_LOOP_GAP or 0.25,
 	ScanFullWorkspace = ge.TRASH_SCAN_FULL_WORKSPACE == true,
 	PostTeleportWait = (type(ge.TRASH_POST_TELEPORT_WAIT) == "number" and ge.TRASH_POST_TELEPORT_WAIT >= 0) and ge.TRASH_POST_TELEPORT_WAIT or 0.08,
+	PromptCacheRefresh = (type(ge.TRASH_PROMPT_CACHE_REFRESH) == "number" and ge.TRASH_PROMPT_CACHE_REFRESH > 0) and ge.TRASH_PROMPT_CACHE_REFRESH or 1.2,
 }
+
+CONFIG.PromptFires = math.clamp(CONFIG.PromptFires, 1, 8)
+CONFIG.MouseClicks = math.clamp(CONFIG.MouseClicks, 1, 8)
+CONFIG.AutoEatLoopGap = math.max(CONFIG.AutoEatLoopGap, 0.08)
 
 local function getHRP()
 	local ch = player.Character
@@ -93,7 +97,6 @@ local function getTrashFolder()
 	end
 	return workspace:WaitForChild(CONFIG.FolderName, 10)
 end
-
 
 local function tapInteractE(times)
 	if not CONFIG.UseInstantE then
@@ -112,7 +115,6 @@ local function tapInteractE(times)
 		end
 	end)
 end
-
 
 local function getVirtualClickXY()
 	if CONFIG.MouseUseCursor then
@@ -153,7 +155,6 @@ local function virtualEatMouseClicks()
 		end
 	end
 end
-
 
 local function firePrompt(prompt)
 	if typeof(prompt) ~= "Instance" or not prompt:IsA("ProximityPrompt") then
@@ -238,19 +239,64 @@ local function collectNearbyPromptsFromRoot(root, origin, radius, seen, candidat
 	end
 end
 
+local promptCache = {
+	list = {},
+	nextRefreshAt = 0,
+	lastFolder = nil,
+}
+
+local function appendPromptsFromRoot(root, seen, outList)
+	if not root then
+		return
+	end
+	local ok = pcall(function()
+		for _, d in ipairs(root:GetDescendants()) do
+			if d:IsA("ProximityPrompt") and d.Enabled and d.Parent and not seen[d] then
+				seen[d] = true
+				table.insert(outList, d)
+			end
+		end
+	end)
+	if not ok then
+		warn("[TrashPickup] Prompt cache skip under", root:GetFullName())
+	end
+end
+
+local function refreshPromptCache(trashFolder)
+	local now = os.clock()
+	if promptCache.lastFolder == trashFolder and now < promptCache.nextRefreshAt then
+		return
+	end
+	local seen = {}
+	local list = {}
+	appendPromptsFromRoot(trashFolder, seen, list)
+	appendPromptsFromRoot(player.Character, seen, list)
+	if CONFIG.ScanFullWorkspace then
+		appendPromptsFromRoot(workspace, seen, list)
+	end
+	promptCache.list = list
+	promptCache.lastFolder = trashFolder
+	promptCache.nextRefreshAt = now + CONFIG.PromptCacheRefresh
+end
 
 local function fireClosestPrompt(origin, radius, anchorPart, trashFolder)
+	refreshPromptCache(trashFolder)
 	local candidates = {}
 	local seen = {}
 	collectNearbyPromptsFromRoot(anchorPart, origin, radius, seen, candidates)
 	if #candidates == 0 then
-		collectNearbyPromptsFromRoot(trashFolder, origin, radius, seen, candidates)
-	end
-	if #candidates == 0 then
-		collectNearbyPromptsFromRoot(player.Character, origin, radius, seen, candidates)
-	end
-	if #candidates == 0 and CONFIG.ScanFullWorkspace then
-		collectNearbyPromptsFromRoot(workspace, origin, radius, seen, candidates)
+		for _, d in ipairs(promptCache.list) do
+			if d and d.Parent and d.Enabled and not seen[d] then
+				local pos = getPromptPosition(d)
+				if pos then
+					local dist = (pos - origin).Magnitude
+					if dist <= radius then
+						seen[d] = true
+						table.insert(candidates, { prompt = d, dist = dist })
+					end
+				end
+			end
+		end
 	end
 	local function pickClosest(onlyIfMatchesFilter)
 		local bestPrompt, bestDist
@@ -313,7 +359,6 @@ local function teleportToPart(part)
 	return true
 end
 
-
 local guiRunning = false
 local toggleBtn
 local autoEatBtn
@@ -352,7 +397,7 @@ local function processPartList(trashFolder, parts, seenParts)
 		if ge.TRASH_PICKUP_STOP then
 			return
 		end
-		
+
 		seenParts[part] = true
 		local hrp = getHRP()
 		if not hrp then
@@ -456,6 +501,12 @@ autoEatBtn.Parent = panel
 setAutoEatVisual()
 
 do
+	if ge._TrashPickupDragInputConn then
+		pcall(function()
+			ge._TrashPickupDragInputConn:Disconnect()
+		end)
+		ge._TrashPickupDragInputConn = nil
+	end
 	local dragging = false
 	local dragInput
 	local dragStart
@@ -477,7 +528,7 @@ do
 			dragInput = input
 		end
 	end)
-	UserInputService.InputChanged:Connect(function(input)
+	ge._TrashPickupDragInputConn = UserInputService.InputChanged:Connect(function(input)
 		if dragging and input == dragInput then
 			local delta = input.Position - dragStart
 			panel.Position = UDim2.new(
