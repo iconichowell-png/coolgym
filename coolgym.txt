@@ -17,12 +17,15 @@ if ge.TRASH_INSTANT_HOLD ~= false then
 	end
 	local okHook, errHook = pcall(function()
 		ge._TrashPickupPromptHoldConn = ProximityPromptService.PromptButtonHoldBegan:Connect(function(prompt)
-			if typeof(prompt) ~= "Instance" or not prompt:IsA("ProximityPrompt") then
-				return
-			end
-			if typeof(fireproximityprompt) == "function" then
-				pcall(fireproximityprompt, prompt)
-			end
+			
+			task.defer(function()
+				if typeof(prompt) ~= "Instance" or not prompt:IsA("ProximityPrompt") then
+					return
+				end
+				if typeof(fireproximityprompt) == "function" then
+					pcall(fireproximityprompt, prompt)
+				end
+			end)
 		end)
 	end)
 	if okHook then
@@ -44,7 +47,7 @@ local CONFIG = {
 	FolderName = (type(ge.TRASH_FOLDER_NAME) == "string" and ge.TRASH_FOLDER_NAME ~= "") and ge.TRASH_FOLDER_NAME or "TrashLocations",
 	PartName = (type(ge.TRASH_PART_NAME) == "string" and ge.TRASH_PART_NAME ~= "") and ge.TRASH_PART_NAME or "Part",
 	StepDelay = (type(ge.TRASH_STEP_DELAY) == "number" and ge.TRASH_STEP_DELAY >= 0) and ge.TRASH_STEP_DELAY or 0.04,
-
+	
 	YOffset = (type(ge.TRASH_Y_OFFSET) == "number") and ge.TRASH_Y_OFFSET or 3,
 	PromptRadius = (type(ge.TRASH_PROMPT_RADIUS) == "number" and ge.TRASH_PROMPT_RADIUS > 0) and ge.TRASH_PROMPT_RADIUS or 7,
 	PromptFires = (type(ge.TRASH_PROMPT_FIRES) == "number" and ge.TRASH_PROMPT_FIRES >= 1) and math.floor(ge.TRASH_PROMPT_FIRES) or 5,
@@ -67,9 +70,12 @@ local CONFIG = {
 	EInterval = (type(ge.TRASH_E_INTERVAL) == "number" and ge.TRASH_E_INTERVAL >= 0) and ge.TRASH_E_INTERVAL or 0.025,
 	UseInstantE = ge.TRASH_INSTANT_E ~= false,
 	UseAutoMouse = ge.TRASH_AUTO_MOUSE ~= false,
-	MouseClicks = (type(ge.TRASH_MOUSE_CLICKS) == "number" and ge.TRASH_MOUSE_CLICKS >= 1) and math.floor(ge.TRASH_MOUSE_CLICKS) or 4,
-	MouseClickGap = (type(ge.TRASH_MOUSE_CLICK_GAP) == "number" and ge.TRASH_MOUSE_CLICK_GAP >= 0) and ge.TRASH_MOUSE_CLICK_GAP or 0.055,
+	MouseClicks = (type(ge.TRASH_MOUSE_CLICKS) == "number" and ge.TRASH_MOUSE_CLICKS >= 1) and math.floor(ge.TRASH_MOUSE_CLICKS) or 2,
+	MouseClickGap = (type(ge.TRASH_MOUSE_CLICK_GAP) == "number" and ge.TRASH_MOUSE_CLICK_GAP >= 0) and ge.TRASH_MOUSE_CLICK_GAP or 0.08,
 	MouseUseCursor = ge.TRASH_MOUSE_USE_CURSOR == true,
+	AutoEatLoopGap = (type(ge.TRASH_AUTO_EAT_LOOP_GAP) == "number" and ge.TRASH_AUTO_EAT_LOOP_GAP >= 0) and ge.TRASH_AUTO_EAT_LOOP_GAP or 0.25,
+	ScanFullWorkspace = ge.TRASH_SCAN_FULL_WORKSPACE == true,
+	PostTeleportWait = (type(ge.TRASH_POST_TELEPORT_WAIT) == "number" and ge.TRASH_POST_TELEPORT_WAIT >= 0) and ge.TRASH_POST_TELEPORT_WAIT or 0.08,
 }
 
 local function getHRP()
@@ -93,23 +99,29 @@ local function tapInteractE(times)
 	if not CONFIG.UseInstantE then
 		return
 	end
-	local key = CONFIG.InteractKey
-	times = times or CONFIG.EBurst
-	for _ = 1, times do
-		pcall(function()
-			VirtualInputManager:SendKeyEvent(true, key, false, game)
-			task.wait(0.02)
-			VirtualInputManager:SendKeyEvent(false, key, false, game)
-		end)
-		task.wait(CONFIG.EInterval)
-	end
+	pcall(function()
+		local key = CONFIG.InteractKey
+		times = times or CONFIG.EBurst
+		for _ = 1, times do
+			pcall(function()
+				VirtualInputManager:SendKeyEvent(true, key, false, game)
+				task.wait(0.02)
+				VirtualInputManager:SendKeyEvent(false, key, false, game)
+			end)
+			task.wait(CONFIG.EInterval)
+		end
+	end)
 end
 
 
 local function getVirtualClickXY()
 	if CONFIG.MouseUseCursor then
-		local p = UserInputService:GetMouseLocation()
-		return p.X, p.Y
+		local ok, p = pcall(function()
+			return UserInputService:GetMouseLocation()
+		end)
+		if ok and p then
+			return p.X, p.Y
+		end
 	end
 	local cam = workspace.CurrentCamera
 	if cam then
@@ -124,7 +136,7 @@ local function virtualLeftClickOnce()
 	pcall(function()
 		VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
 	end)
-	task.wait(0.02)
+	task.wait(0.03)
 	pcall(function()
 		VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
 	end)
@@ -203,19 +215,42 @@ local function promptMatchesTextFilter(prompt)
 	return false
 end
 
-
-local function fireClosestPrompt(origin, radius)
-	local candidates = {}
-	for _, d in ipairs(workspace:GetDescendants()) do
-		if d:IsA("ProximityPrompt") and d.Enabled then
-			local pos = getPromptPosition(d)
-			if pos then
-				local dist = (pos - origin).Magnitude
-				if dist <= radius then
-					table.insert(candidates, { prompt = d, dist = dist })
+local function collectNearbyPromptsFromRoot(root, origin, radius, seen, candidates)
+	if not root then
+		return
+	end
+	local ok = pcall(function()
+		for _, d in ipairs(root:GetDescendants()) do
+			if d:IsA("ProximityPrompt") and d.Enabled and not seen[d] then
+				local pos = getPromptPosition(d)
+				if pos then
+					local dist = (pos - origin).Magnitude
+					if dist <= radius then
+						seen[d] = true
+						table.insert(candidates, { prompt = d, dist = dist })
+					end
 				end
 			end
 		end
+	end)
+	if not ok then
+		warn("[TrashPickup] Prompt scan skipped (instance error) under", root:GetFullName())
+	end
+end
+
+
+local function fireClosestPrompt(origin, radius, anchorPart, trashFolder)
+	local candidates = {}
+	local seen = {}
+	collectNearbyPromptsFromRoot(anchorPart, origin, radius, seen, candidates)
+	if #candidates == 0 then
+		collectNearbyPromptsFromRoot(trashFolder, origin, radius, seen, candidates)
+	end
+	if #candidates == 0 then
+		collectNearbyPromptsFromRoot(player.Character, origin, radius, seen, candidates)
+	end
+	if #candidates == 0 and CONFIG.ScanFullWorkspace then
+		collectNearbyPromptsFromRoot(workspace, origin, radius, seen, candidates)
 	end
 	local function pickClosest(onlyIfMatchesFilter)
 		local bestPrompt, bestDist
@@ -238,7 +273,7 @@ local function fireClosestPrompt(origin, radius)
 	end
 	local fires = 0
 	for pass = 1, CONFIG.PromptFires do
-		firePrompt(bestPrompt)
+		pcall(firePrompt, bestPrompt)
 		fires = fires + 1
 		if pass < CONFIG.PromptFires then
 			task.wait(CONFIG.PromptFireGap)
@@ -247,10 +282,10 @@ local function fireClosestPrompt(origin, radius)
 	return fires
 end
 
-local function collectParts(folder)
+local function collectParts(folder, seenParts)
 	local list = {}
-	for _, ch in ipairs(folder:GetChildren()) do
-		if ch.Name == CONFIG.PartName and (ch:IsA("BasePart") or ch:IsA("Model")) then
+	for _, ch in ipairs(folder:GetDescendants()) do
+		if ch.Name == CONFIG.PartName and (ch:IsA("BasePart") or ch:IsA("Model")) and not seenParts[ch] then
 			table.insert(list, ch)
 		end
 	end
@@ -281,6 +316,9 @@ end
 
 local guiRunning = false
 local toggleBtn
+local autoEatBtn
+local autoEatLoopToken = 0
+local autoEatEnabled = CONFIG.UseAutoMouse
 
 local function setToggleVisual()
 	if toggleBtn then
@@ -288,11 +326,34 @@ local function setToggleVisual()
 	end
 end
 
-local function processPartList(parts)
+local function setAutoEatVisual()
+	if autoEatBtn then
+		autoEatBtn.Text = autoEatEnabled and "Auto Eat: On" or "Auto Eat: Off"
+		autoEatBtn.BackgroundColor3 = autoEatEnabled and Color3.fromRGB(78, 132, 84) or Color3.fromRGB(90, 90, 95)
+	end
+end
+
+local function startAutoEatLoop()
+	if not autoEatEnabled then
+		return
+	end
+	autoEatLoopToken = autoEatLoopToken + 1
+	local myToken = autoEatLoopToken
+	task.spawn(function()
+		while guiRunning and not ge.TRASH_PICKUP_STOP and myToken == autoEatLoopToken do
+			pcall(virtualEatMouseClicks)
+			task.wait(CONFIG.AutoEatLoopGap)
+		end
+	end)
+end
+
+local function processPartList(trashFolder, parts, seenParts)
 	for i, part in ipairs(parts) do
 		if ge.TRASH_PICKUP_STOP then
 			return
 		end
+		
+		seenParts[part] = true
 		local hrp = getHRP()
 		if not hrp then
 			warn("[TrashPickup] No character — waiting…")
@@ -302,12 +363,16 @@ local function processPartList(parts)
 		if not teleportToPart(part) then
 			warn("[TrashPickup] Teleport failed for", part:GetFullName())
 		else
-			task.wait(0.02)
-			tapInteractE()
-			virtualEatMouseClicks()
-			local origin = getHRP() and getHRP().Position or part.Position
-			local n = fireClosestPrompt(origin, CONFIG.PromptRadius)
-			print(string.format("[TrashPickup] %d/%d %s | fires: %d r=%.1f", i, #parts, part.Name, n, CONFIG.PromptRadius))
+			task.wait(CONFIG.PostTeleportWait)
+			local okInteract, errInteract = pcall(function()
+				tapInteractE()
+				local origin = getHRP() and getHRP().Position or part.Position
+				local n = fireClosestPrompt(origin, CONFIG.PromptRadius, part, trashFolder)
+				print(string.format("[TrashPickup] %d/%d %s | fires: %d r=%.1f", i, #parts, part.Name, n, CONFIG.PromptRadius))
+			end)
+			if not okInteract then
+				warn("[TrashPickup] Interact step failed:", errInteract)
+			end
 		end
 		task.wait(CONFIG.StepDelay)
 	end
@@ -315,18 +380,19 @@ end
 
 local function runTrashWorker()
 	task.spawn(function()
+		local seenParts = setmetatable({}, { __mode = "k" })
 		while not ge.TRASH_PICKUP_STOP do
 			local folder = getTrashFolder()
 			if not folder then
 				warn("[TrashPickup] Missing Workspace." .. CONFIG.FolderName .. " — retrying…")
 				task.wait(1)
 			else
-				local parts = collectParts(folder)
+				local parts = collectParts(folder, seenParts)
 				if #parts == 0 then
 					task.wait(0.2)
 				else
-					print("[TrashPickup] Scan:", #parts, CONFIG.PartName .. "(s) in", folder.Name)
-					processPartList(parts)
+					print("[TrashPickup] New scan:", #parts, "new", CONFIG.PartName .. "(s) in", folder.Name)
+					processPartList(folder, parts, seenParts)
 					if ge.TRASH_PICKUP_STOP then
 						break
 					end
@@ -353,7 +419,7 @@ screenGui.Parent = PlayerGui
 
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
-panel.Size = UDim2.new(0, 152, 0, 48)
+panel.Size = UDim2.new(0, 178, 0, 86)
 panel.Position = UDim2.new(0, 14, 0.5, -24)
 panel.BackgroundColor3 = Color3.fromRGB(38, 38, 40)
 panel.BorderSizePixel = 0
@@ -366,7 +432,7 @@ stroke.Parent = panel
 
 toggleBtn = Instance.new("TextButton")
 toggleBtn.Name = "Toggle"
-toggleBtn.Size = UDim2.new(1, -12, 1, -10)
+toggleBtn.Size = UDim2.new(1, -12, 0, 34)
 toggleBtn.Position = UDim2.new(0, 6, 0, 5)
 toggleBtn.BackgroundColor3 = Color3.fromRGB(105, 105, 110)
 toggleBtn.BorderSizePixel = 0
@@ -377,9 +443,57 @@ toggleBtn.Text = "Start"
 toggleBtn.AutoButtonColor = true
 toggleBtn.Parent = panel
 
+autoEatBtn = Instance.new("TextButton")
+autoEatBtn.Name = "AutoEatToggle"
+autoEatBtn.Size = UDim2.new(1, -12, 0, 34)
+autoEatBtn.Position = UDim2.new(0, 6, 0, 45)
+autoEatBtn.BorderSizePixel = 0
+autoEatBtn.Font = Enum.Font.GothamMedium
+autoEatBtn.TextSize = 14
+autoEatBtn.TextColor3 = Color3.new(1, 1, 1)
+autoEatBtn.AutoButtonColor = true
+autoEatBtn.Parent = panel
+setAutoEatVisual()
+
+do
+	local dragging = false
+	local dragInput
+	local dragStart
+	local startPos
+	panel.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = panel.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+	panel.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			dragInput = input
+		end
+	end)
+	UserInputService.InputChanged:Connect(function(input)
+		if dragging and input == dragInput then
+			local delta = input.Position - dragStart
+			panel.Position = UDim2.new(
+				startPos.X.Scale,
+				startPos.X.Offset + delta.X,
+				startPos.Y.Scale,
+				startPos.Y.Offset + delta.Y
+			)
+		end
+	end)
+end
+
 toggleBtn.MouseButton1Click:Connect(function()
 	if guiRunning then
 		ge.TRASH_PICKUP_STOP = true
+		autoEatLoopToken = autoEatLoopToken + 1
 	else
 		local folder = getTrashFolder()
 		if not folder then
@@ -389,6 +503,17 @@ toggleBtn.MouseButton1Click:Connect(function()
 		ge.TRASH_PICKUP_STOP = false
 		guiRunning = true
 		setToggleVisual()
+		startAutoEatLoop()
 		runTrashWorker()
+	end
+end)
+
+autoEatBtn.MouseButton1Click:Connect(function()
+	autoEatEnabled = not autoEatEnabled
+	setAutoEatVisual()
+	if not autoEatEnabled then
+		autoEatLoopToken = autoEatLoopToken + 1
+	elseif guiRunning and not ge.TRASH_PICKUP_STOP then
+		startAutoEatLoop()
 	end
 end)
